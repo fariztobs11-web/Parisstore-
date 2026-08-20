@@ -1,0 +1,312 @@
+import os
+import json
+import uuid
+from datetime import datetime
+from dotenv import load_dotenv
+from telegram import Update, ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardMarkup, InlineKeyboardButton
+from telegram.ext import (
+    ApplicationBuilder, CommandHandler, MessageHandler,
+    ContextTypes, filters, CallbackQueryHandler
+)
+
+load_dotenv()
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+ADMIN_IDS = [int(os.getenv("ADMIN_ID", "123456789"))]  # Ganti ID kamu
+
+# --- Inisialisasi Database ---
+def init_file(filename, default):
+    if not os.path.exists(filename):
+        with open(filename, 'w') as f:
+            json.dump(default, f)
+
+init_file("users.json", {})       # user_id: {saldo, nama, banned, join_date}
+init_file("numbers.json", {})    # nomor: {harga, stok, keterangan}
+init_file("orders.json", {})     # order_id: {user_id, nomor, harga, tanggal, status}
+init_file("deposits.json", {})   # dep_id: {user_id, nominal, bukti, status, tanggal}
+init_file("admins.json", {str(ADMIN_IDS[0]): {"level": "owner"}})
+
+# --- Baca/Tulis Data ---
+def load_json(filename):
+    with open(filename, 'r') as f: return json.load(f)
+def save_json(filename, data):
+    with open(filename, 'w') as f: json.dump(data, f, indent=2, ensure_ascii=False)
+
+# --- Cek Admin ---
+def is_admin(user_id):
+    return user_id in ADMIN_IDS or str(user_id) in load_json("admins.json")
+
+# --- Menu Utama User ---
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = str(update.effective_user.id)
+    users = load_json("users.json")
+
+    if uid not in users:
+        users[uid] = {
+            "saldo": 0,
+            "nama": update.effective_user.first_name or "User",
+            "banned": False,
+            "join_date": str(datetime.now())
+        }
+        save_json("users.json", users)
+
+    if users[uid].get("banned", False):
+        await update.message.reply_text("❌ Maaf, akun kamu telah dibanned. Hubungi admin.")
+        return
+
+    keyboard = [
+        [KeyboardButton("📋 Katalog Noktel"), KeyboardButton("💰 Saldo Saya")],
+        [KeyboardButton("💎 Deposit Saldo"), KeyboardButton("🛒 Pesanan Saya")]
+    ]
+    if is_admin(update.effective_user.id):
+        keyboard.append([KeyboardButton("🔧 PANEL ADMIN")])
+
+    await update.message.reply_text(
+        f"👋 Halo {users[uid]['nama']}! Selamat Datang di Toko Noktel\n"
+        "Pilih menu di bawah ya 👇",
+        reply_markup=ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
+    )
+
+# --- Cek Saldo ---
+async def saldo_saya(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = str(update.effective_user.id)
+    saldo = load_json("users.json")[uid]["saldo"]
+    await update.message.reply_text(f"💰 Saldo kamu saat ini: **Rp {saldo:,}**", parse_mode="Markdown")
+
+# --- Katalog Noktel ---
+async def katalog(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    nums = load_json("numbers.json")
+    if not nums:
+        await update.message.reply_text("📋 Katalog masih kosong, cek lagi nanti ya!")
+        return
+    msg = "📋 Daftar Nomor Tersedia:\n\n"
+    for no, info in nums.items():
+        if info.get("stok", 0) > 0:
+            msg += f"• `{no}` — Rp {info['harga']:,} (stok: {info['stok']})\n"
+    msg += "\n✍️ Ketik langsung nomor yang mau dibeli untuk pesan!"
+    await update.message.reply_text(msg, parse_mode="Markdown")
+
+# --- Proses Beli Noktel ---
+async def proses_beli(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    teks = update.message.text.strip()
+    uid = str(update.effective_user.id)
+    users = load_json("users.json")
+    nums = load_json("numbers.json")
+
+    if users[uid].get("banned", False):
+        return
+
+    if teks in nums and nums[teks].get("stok", 0) > 0:
+        harga = nums[teks]["harga"]
+        saldo = users[uid]["saldo"]
+
+        if saldo < harga:
+            await update.message.reply_text(
+                f"❌ Saldo tidak cukup!\n"
+                f"Harga: Rp {harga:,}\nSaldo kamu: Rp {saldo:,}\n\n"
+                "Silakan deposit dulu via menu 💎 Deposit Saldo"
+            )
+            return
+
+        # Kurangi saldo & stok
+        users[uid]["saldo"] -= harga
+        nums[teks]["stok"] -= 1
+        if nums[teks]["stok"] == 0:
+            del nums[teks]
+
+        order_id = str(uuid.uuid4())[:8].upper()
+        orders = load_json("orders.json")
+        orders[order_id] = {
+            "user_id": uid,
+            "nomor": teks,
+            "harga": harga,
+            "tanggal": str(datetime.now()),
+            "status": "selesai"
+        }
+
+        save_json("users.json", users)
+        save_json("numbers.json", nums)
+        save_json("orders.json", orders)
+
+        await update.message.reply_text(
+            f"✅ PEMBELIAN BERHASIL!\n"
+            f"━━━━━━━━━━━━━━━\n"
+            f"📦 Order ID: `{order_id}`\n"
+            f"📱 Nomor: `{teks}`\n"
+            f"💸 Harga: Rp {harga:,}\n"
+            f"💰 Sisa Saldo: Rp {users[uid]['saldo']:,}\n"
+            f"━━━━━━━━━━━━━━━\n"
+            f"Terima kasih sudah beli! ✨",
+            parse_mode="Markdown"
+        )
+
+        # Notifikasi ke semua admin
+        for aid in ADMIN_IDS:
+            await context.bot.send_message(aid,
+                f"🛒 TRANSAKSI BARU!\nUser ID: {uid}\nNomor: {teks}\nHarga: Rp {harga:,}\nOrder ID: {order_id}")
+
+# --- Sistem Deposit / Penyetor Saldo ---
+async def deposit_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "💎 CARA DEPOSIT SALDO:\n"
+        "━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        "1. Transfer ke rekening berikut:\n"
+        "   BCA: 1234567890 a.n. Toko Noktel\n"
+        "   Dana: 0812-xxxx-xxxx\n\n"
+        "2. Kirim bukti transfer + nominal ke sini dengan format:\n"
+        "   `deposit 50000` lalu kirim foto bukti\n\n"
+        "3. Admin akan konfirmasi & saldo masuk otomatis ✅"
+    )
+
+async def deposit_ajukan(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    teks = update.message.text.lower()
+    if "deposit" in teks:
+        try:
+            nominal = int(''.join(filter(str.isdigit, teks)))
+            if nominal < 10000:
+                await update.message.reply_text("❌ Minimal deposit Rp 10.000")
+                return
+            uid = str(update.effective_user.id)
+            dep_id = str(uuid.uuid4())[:6].upper()
+            deposits = load_json("deposits.json")
+            deposits[dep_id] = {
+                "user_id": uid,
+                "nominal": nominal,
+                "status": "menunggu",
+                "tanggal": str(datetime.now())
+            }
+            save_json("deposits.json", deposits)
+            await update.message.reply_text(
+                f"✅ Deposit Diajukan!\n"
+                f"ID: `{dep_id}`\nNominal: Rp {nominal:,}\n\n"
+                f"📸 Sekarang kirim foto/screenshot bukti transfer ya!",
+                parse_mode="Markdown"
+            )
+            context.user_data["deposit_id"] = dep_id
+        except:
+            await update.message.reply_text("❌ Format salah! Contoh: `deposit 50000`")
+
+# Terima bukti foto
+async def terima_bukti(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if "deposit_id" not in context.user_data:
+        return
+    dep_id = context.user_data["deposit_id"]
+    photo = update.message.photo[-1]
+    file_id = photo.file_id
+    deposits = load_json("deposits.json")
+    if dep_id in deposits:
+        deposits[dep_id]["bukti_file_id"] = file_id
+        save_json("deposits.json", deposits)
+        uid = str(update.effective_user.id)
+        # Notif admin
+        for aid in ADMIN_IDS:
+            kb = InlineKeyboardMarkup([
+                [InlineKeyboardButton("✅ Terima", callback_data=f"acc:{dep_id}"),
+                 InlineKeyboardButton("❌ Tolak", callback_data=f"rej:{dep_id}")]
+            ])
+            await context.bot.send_photo(aid, file_id,
+                caption=f"💎 MENUNGGU KONFIRMASI DEPOSIT\n\n"
+                f"ID: `{dep_id}`\nUser ID: {uid}\nNominal: Rp {deposits[dep_id]['nominal']:,}",
+                reply_markup=kb, parse_mode="Markdown")
+        await update.message.reply_text("📸 Bukti diterima! Menunggu admin konfirmasi ya...")
+        del context.user_data["deposit_id"]
+
+# --- Panel Admin Handler ---
+async def panel_admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        return
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("➕ Tambah Noktel", callback_data="adm:addnom")],
+        [InlineKeyboardButton("📋 Daftar Noktel", callback_data="adm:listnom")],
+        [InlineKeyboardButton("👤 Daftar User", callback_data="adm:listuser")],
+        [InlineKeyboardButton("📊 Statistik", callback_data="adm:stat")],
+        [InlineKeyboardButton("🚫 Banned User", callback_data="adm:ban")]
+    ])
+    await update.message.reply_text("🔧 PANEL ADMIN — Pilih fitur:", reply_markup=kb)
+
+# --- Tombol Admin (Terima/Tolak Deposit) ---
+async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    data = query.data.split(":")
+    action, dep_id = data[0], data[1]
+
+    deposits = load_json("deposits.json")
+    users = load_json("users.json")
+
+    if dep_id not in deposits:
+        await query.edit_message_text("❌ Deposit tidak ditemukan!")
+        return
+
+    if deposits[dep_id]["status"] != "menunggu":
+        await query.edit_message_text("⚠️ Deposit sudah diproses sebelumnya!")
+        return
+
+    uid = deposits[dep_id]["user_id"]
+    nominal = deposits[dep_id]["nominal"]
+
+    if action == "acc":
+        users[uid]["saldo"] += nominal
+        deposits[dep_id]["status"] = "sukses"
+        save_json("users.json", users)
+        save_json("deposits.json", deposits)
+        await query.edit_message_text(f"✅ Deposit Diterima! Rp {nominal:,} masuk ke saldo user.")
+        await context.bot.send_message(uid, f"💎 Deposit Berhasil! Rp {nominal:,} sudah masuk ke saldo kamu.")
+    elif action == "rej":
+        deposits[dep_id]["status"] = "ditolak"
+        save_json("deposits.json", deposits)
+        await query.edit_message_text("❌ Deposit Ditolak.")
+        await context.bot.send_message(uid, f"💎 Deposit ID `{dep_id}` ditolak. Cek bukti atau hubungi admin ya.")
+
+# --- Perintah Admin Langsung ---
+async def add_nomor(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        return
+    if len(context.args) < 2:
+        await update.message.reply_text("Pakai: /addnomor 0812xxxxxxx 500000 [stok]")
+        return
+    nomor = context.args[0]
+    harga = int(context.args[1])
+    stok = int(context.args[2]) if len(context.args) > 2 else 1
+    nums = load_json("numbers.json")
+    nums[nomor] = {"harga": harga, "stok": stok, "tambah": str(datetime.now())}
+    save_json("numbers.json", nums)
+    await update.message.reply_text(f"✅ Ditambahkan:\nNomor: {nomor}\nHarga: Rp {harga:,}\nStok: {stok}")
+
+async def daftar_pesanan_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = str(update.effective_user.id)
+    orders = load_json("orders.json")
+    msg = "🛒 Riwayat Pesanan Kamu:\n\n"
+    ada = False
+    for oid, od in orders.items():
+        if od["user_id"] == uid:
+            msg += f"• {od['tanggal'][:10]} — {od['nomor']} — Rp {od['harga']:,}\n"
+            ada = True
+    await update.message.reply_text(msg if ada else "Belum ada pesanan. Yuk beli nomor pertama kamu! 😄")
+
+# --- Daftar Perintah ---
+def main():
+    app = ApplicationBuilder().token(BOT_TOKEN).build()
+
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("addnomor", add_nomor))
+
+    # Menu User
+    app.add_handler(MessageHandler(filters.Regex("^📋 Katalog Noktel$"), katalog))
+    app.add_handler(MessageHandler(filters.Regex("^💰 Saldo Saya$"), saldo_saya))
+    app.add_handler(MessageHandler(filters.Regex("^💎 Deposit Saldo$"), deposit_menu))
+    app.add_handler(MessageHandler(filters.Regex("^🛒 Pesanan Saya$"), daftar_pesanan_user))
+    app.add_handler(MessageHandler(filters.Regex("^🔧 PANEL ADMIN$"), panel_admin))
+
+    # Proses Deposit & Beli
+    app.add_handler(MessageHandler(filters.PHOTO, terima_bukti))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.Regex("deposit"), deposit_ajukan))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, proses_beli))
+
+    # Callback Panel & Deposit
+    app.add_handler(CallbackQueryHandler(admin_callback, pattern="^(acc|rej):"))
+
+    print("🤖 Bot Toko Noktel Berjalan...")
+    app.run_polling()
+
+if __name__ == "__main__":
+    main()
